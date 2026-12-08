@@ -302,9 +302,9 @@
       <textarea id="description" placeholder="ESP32 dev board, 51x28mm, USB-C cutout on one side, power switch on another, 4x M2.5 mounting standoffs 43mm apart..."></textarea>
 
       <div class="importrow">
-        <span>Have a project spec already? Import a JSON file to auto-fill this.</span>
-        <button type="button" class="btn ghost" id="importBtn">Import JSON</button>
-        <input type="file" id="importFile" accept=".json" style="display:none">
+        <span>Have a project spec already? Import a MakeSpec .spec file to fill this in from your project parts.</span>
+        <button type="button" class="btn ghost" id="importBtn">Import from MakeSpec</button>
+        <input type="file" id="importFile" accept=".spec,.json,application/json" style="display:none">
       </div>
 
       <details class="keybox" id="keybox">
@@ -388,6 +388,8 @@ Respond with ONLY the corrected OpenSCAD code, no markdown fences, no explanatio
 
 let lastScad = '', lastReadme = '', lastDescription = '';
 
+let lastSpec = null;   // the MakeSpec spec that was imported, kept so it round-trips in the project JSON
+
 async function callOpenRouter(apiKey, model, systemPrompt, userContent){
   const r = await fetch('https://openrouter.ai/api/v1/chat/completions', {
     method: 'POST',
@@ -403,13 +405,29 @@ async function callOpenRouter(apiKey, model, systemPrompt, userContent){
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userContent }
       ],
-      temperature: 0.2
+      temperature: 0.2,
+      max_tokens: 16000
     })
   });
-  const data = await r.json();
-  if (!r.ok) throw new Error(data.error?.message || JSON.stringify(data));
-  let text = data.choices?.[0]?.message?.content || '';
-  return text.replace(/^```(?:scad|openscad)?\n?/i, '').replace(/```$/, '').trim();
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error?.message || ('Request failed (' + r.status + ')'));
+  if (data.error) throw new Error(data.error.message || JSON.stringify(data.error));
+
+  const choice = data.choices?.[0];
+  let raw = choice?.message?.content;
+  if (Array.isArray(raw)) raw = raw.map(p => (typeof p === 'string' ? p : p?.text || '')).join('');
+  raw = String(raw || '');
+
+  // Prefer the contents of a fenced code block if the model wrapped its answer in prose.
+  const fenced = raw.match(/```[a-zA-Z]*\n([\s\S]*?)```/);
+  const text = (fenced ? fenced[1] : raw.replace(/^```[a-zA-Z]*\n?/, '').replace(/```\s*$/, '')).trim();
+
+  if (!text) {
+    throw new Error('The model returned an empty reply' +
+      (choice?.finish_reason ? ' (finish reason: ' + choice.finish_reason + ')' : '') +
+      '. Try again or pick a different model.');
+  }
+  return { text, truncated: choice?.finish_reason === 'length' };
 }
 
 function setPipeline(step){
@@ -418,33 +436,76 @@ function setPipeline(step){
   });
 }
 
-// ---- Import ----
+// ---- Import (MakeSpec .spec / .json) ----
+function partBox(p){
+  // Overall size of a MakeSpec part from its 3D primitives (mm), falling back to dimensions_mm.
+  let w=0,h=0,d=0;
+  (p.primitives||[]).forEach(q=>{
+    const r = Number(q.radius)||0;
+    const pw = Number(q.w) || r*2, ph = Number(q.h) || r*2, pd = Number(q.d) || r*2;
+    w=Math.max(w,pw+2*Math.abs(Number(q.x)||0)); h=Math.max(h,ph+2*Math.abs(Number(q.y)||0)); d=Math.max(d,pd+2*Math.abs(Number(q.z)||0));
+  });
+  const dm=p.dimensions_mm||{};
+  if(!w) w=Number(dm.w)||0; if(!h) h=Number(dm.h??dm.height)||0; if(!d) d=Number(dm.d)||0;
+  return (w||h||d) ? `${Math.round(w)}x${Math.round(d)}x${Math.round(h)}mm (W x D x H)` : '';
+}
+function pos(p){
+  const q=(p.instances&&p.instances[0]?.position_mm)||p.position_mm;
+  return q ? `at x=${Math.round(q.x||0)}, y=${Math.round(q.y||0)}, z=${Math.round(q.z||0)}mm` : '';
+}
+function specToDescription(data){
+  const spec = data.state?.currentSpec || data.currentSpec || data;
+  const fi = data.form_inputs || {};
+  const parts = Array.isArray(spec.parts) ? spec.parts : [];
+  const isCase = p => p.printable === true && /enclosure|case|housing|box|lid|cover|bezel/i.test(p.name||'');
+  const caseParts = parts.filter(isCase);
+  const contents = parts.filter(p => !isCase(p) && p.printable !== true && !/screw|nut|bolt|wire|solder|glue|tape|tool/i.test(p.name||''));
+  const lines = [];
+  const title = spec.project_title || fi.idea;
+  if (title) lines.push(`Project: ${title}`);
+  if (spec.summary || fi.description) lines.push(`Summary: ${spec.summary || fi.description}`);
+  if (contents.length) {
+    lines.push('Parts the enclosure must house (size, position in the assembly):');
+    contents.forEach(p => {
+      const bits = [partBox(p), pos(p)].filter(Boolean).join(', ');
+      const qty = p.qty > 1 ? ` x${p.qty}` : '';
+      const pins = (p.pins||[]).length ? ` Connectors/pins: ${p.pins.map(x=>x.label||x.name||x).join(', ')}.` : '';
+      lines.push(`- ${p.name}${qty}${bits ? ' - ' + bits : ''}.${pins}${p.notes ? ' ' + p.notes : ''}`);
+    });
+  } else if (parts.length) {
+    lines.push('Parts: ' + parts.map(p => `${p.name} ${partBox(p)}`.trim()).join(', '));
+  }
+  if (caseParts.length) {
+    lines.push('The spec already sketches these printed parts; replace them with a proper two-part design: ' +
+      caseParts.map(p => `${p.name} ${partBox(p)}`.trim()).join(', '));
+  }
+  if (fi.features) lines.push(`Features/cutouts needed: ${fi.features}`);
+  const noPrinter = (spec.equipment||[]).some(e => /3d print/i.test(typeof e==='string'?e:e.name||''));
+  if (noPrinter) lines.push('Printed on a hobby FDM 3D printer (keep walls >= 2mm, avoid large overhangs).');
+  return lines.join('\n');
+}
+
 document.getElementById('importBtn').onclick = () => document.getElementById('importFile').click();
 document.getElementById('importFile').addEventListener('change', (e) => {
   const file = e.target.files[0];
   if (!file) return;
   const reader = new FileReader();
   reader.onload = (evt) => {
-    const status = document.getElementById('status');
     try {
       const data = JSON.parse(evt.target.result);
-      const spec = data.state?.currentSpec || data.currentSpec || data;
-      const fi = data.form_inputs || {};
-      const parts = [];
-      if (fi.idea || spec.project_title) parts.push(`Project: ${fi.idea || spec.project_title}`);
-      if (fi.description || spec.summary) parts.push(`Description: ${fi.description || spec.summary}`);
-      if (spec.parts?.length) {
-        parts.push('Parts/components to house: ' + spec.parts.map(p =>
-          `${p.name}${p.dimensions_mm ? ` (${p.dimensions_mm.w||'?'}x${p.dimensions_mm.h||'?'}x${p.dimensions_mm.d||'?'}mm)` : ''}`
-        ).join(', '));
+      if (data.tool === 'enclosure-generator') {          // re-import of our own project file
+        document.getElementById('description').value = data.description || '';
+        lastSpec = data.makespec || null;
+        say('Imported saved enclosure project.', 'ok');
+      } else {
+        const text = specToDescription(data);
+        if (!text) throw new Error('No MakeSpec project found in this file.');
+        lastSpec = data;
+        document.getElementById('description').value = text;
+        say('Imported from MakeSpec. Check the sizes below, then generate.', 'ok');
       }
-      if (fi.features) parts.push(`Features/cutouts needed: ${fi.features}`);
-      document.getElementById('description').value = parts.join('\n') || 'No description found in file.';
-      status.className = 'status ok';
-      status.textContent = 'Imported project into description field.';
     } catch (err) {
-      status.className = 'status err';
-      status.textContent = 'Import failed: ' + err.message;
+      say('Import failed: ' + err.message, 'err');
     }
     e.target.value = '';
   };
@@ -471,11 +532,19 @@ document.getElementById('genBtn').addEventListener('click', async () => {
   status.innerHTML = '<span class="spinner"></span>Generating (20-60s)…';
 
   try {
-    let scad = await callOpenRouter(apiKey, model, SYSTEM_PROMPT, description);
+    const first = await callOpenRouter(apiKey, model, SYSTEM_PROMPT, description);
+    let scad = first.text;
+    let truncated = first.truncated;
 
     setPipeline(2);
     status.innerHTML = '<span class="spinner"></span>Checking generated code for errors…';
-    scad = await callOpenRouter(apiKey, model, REVIEW_PROMPT, scad);
+    try {
+      const reviewed = await callOpenRouter(apiKey, model, REVIEW_PROMPT, scad);
+      // Only accept the review if it is a plausible full file, never replace good code with a stub.
+      if (reviewed.text.length >= scad.length * 0.5 && !reviewed.truncated) scad = reviewed.text;
+    } catch (reviewErr) {
+      console.warn('Review step failed, keeping the first draft:', reviewErr);
+    }
     setPipeline(3);
 
     lastScad = scad;
@@ -486,8 +555,13 @@ document.getElementById('genBtn').addEventListener('click', async () => {
     document.getElementById('outputSheet').style.display = '';
     document.getElementById('outputSheet').scrollIntoView({ behavior: 'smooth', block: 'start' });
 
-    status.className = 'status ok';
-    status.textContent = 'Done.';
+    if (truncated) {
+      status.className = 'status err';
+      status.textContent = 'Done, but the model ran out of space so the file may be cut off. Check the end of it.';
+    } else {
+      status.className = 'status ok';
+      status.textContent = 'Done.';
+    }
   } catch (err) {
     status.className = 'status err';
     status.textContent = 'Error: ' + err.message;
@@ -505,13 +579,28 @@ document.getElementById('copyBtn').addEventListener('click', () => {
   });
 });
 
-function downloadBlob(content, filename) {
-  const blob = new Blob([content], { type: 'text/plain' });
+function say(msg, cls) {
+  const s = document.getElementById('status');
+  s.className = 'status' + (cls ? ' ' + cls : '');
+  s.textContent = msg;
+}
+
+// Save a Blob. The anchor must be in the DOM and the object URL must outlive the click:
+// revoking it straight away is what produced empty (0 byte) downloads in Safari and some Chrome builds.
+function saveBlob(blob, filename) {
+  if (!blob || !blob.size) { say('Nothing to download yet. Generate an enclosure first.', 'err'); return; }
+  const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
+  a.href = url;
   a.download = filename;
+  a.style.display = 'none';
+  document.body.appendChild(a);
   a.click();
-  URL.revokeObjectURL(a.href);
+  setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 10000);
+}
+
+function downloadBlob(content, filename, mime) {
+  saveBlob(new Blob([content || ''], { type: mime || 'text/plain;charset=utf-8' }), filename);
 }
 
 document.getElementById('dlScad').addEventListener('click', (e) => {
@@ -521,21 +610,22 @@ document.getElementById('dlScad').addEventListener('click', (e) => {
 
 document.getElementById('dlZip').addEventListener('click', async (e) => {
   e.preventDefault();
+  if (!lastScad) { say('Nothing to download yet. Generate an enclosure first.', 'err'); return; }
+  if (typeof JSZip === 'undefined') {
+    say('The zip library did not load (blocked or offline). Use the .scad download instead.', 'err');
+    return;
+  }
   const zip = new JSZip();
   zip.file('enclosure.scad', lastScad);
   zip.file('README.md', lastReadme);
-  const blob = await zip.generateAsync({ type: 'blob' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = 'enclosure-project.zip';
-  a.click();
-  URL.revokeObjectURL(a.href);
+  if (lastSpec) zip.file('makespec.spec', JSON.stringify(lastSpec, null, 2));
+  saveBlob(await zip.generateAsync({ type: 'blob' }), 'enclosure-project.zip');
 });
 
 document.getElementById('exportJson').addEventListener('click', (e) => {
   e.preventDefault();
-  const pkg = { tool: 'enclosure-generator', version: '1.0.0', description: lastDescription, scad: lastScad };
-  downloadBlob(JSON.stringify(pkg, null, 2), 'enclosure_project.json');
+  const pkg = { tool: 'enclosure-generator', version: '1.1.0', description: lastDescription, scad: lastScad, makespec: lastSpec };
+  downloadBlob(JSON.stringify(pkg, null, 2), 'enclosure_project.json', 'application/json');
 });
 </script>
 </body>
