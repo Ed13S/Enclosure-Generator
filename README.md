@@ -8,6 +8,9 @@ Describe the project you want to put in a case and get a 3D-printable enclosure 
 1. Get a free API key from [OpenRouter](https://openrouter.ai/keys) and paste it into the **API key** box. Optionally choose a model.
 2. Write a description in **Project description**, or use **Import JSON** to bring in a spec from [MakeSpec](https://github.com/Ed13S/MakeSpec).
 3. Press **Generate enclosure**, then **Copy** or download `enclosure.scad` and open it in OpenSCAD.
+4. Or press **Build 3D model** to render it right in your browser (the first run downloads an OpenSCAD engine, about 11 MB). You get a rotatable preview and downloads as **STL, OBJ, GLB, glTF**, or all of them in one zip.
+
+Import a MakeSpec `.spec` file and the description is filled in from your parts, their sizes, positions and connectors.
 
 AI-generated dimensions can be wrong. Check them against your real parts before printing.
 
