@@ -1,3 +1,5 @@
+> **Enclosure Generator is now part of [MakeSpec](https://github.com/Ed13S/MakeSpec).** Describe a project there and it fits a case around your real parts, with a 3D view, dimensions and STL/OBJ/GLB/OpenSCAD export. This page stays available for describing an enclosure in words.
+
 # Enclosure: AI Case Generator
 
 Describe the project you want to put in a case and get a 3D-printable enclosure as an OpenSCAD file (`enclosure.scad`).
